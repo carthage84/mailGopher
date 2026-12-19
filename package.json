@@ -11,6 +11,7 @@
     "start": "node src/index.js",
     "auth": "node src/cli/auth.js",
     "sync-once": "node src/index.js --once",
+    "test": "node --test test/*.test.js",
     "test:parse": "node --test test/*.test.js"
   },
   "engines": {
@@ -24,7 +25,7 @@
     "import",
     "mailporter"
   ],
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {
     "googleapis": "^174.0.1",
     "imapflow": "^1.7.0",
