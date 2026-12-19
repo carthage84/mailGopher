@@ -1,30 +1,32 @@
-import { describe, it, before, after } from 'node:test';
+import { describe, it, after } from 'node:test';
 import assert from 'node:assert/strict';
 import net from 'node:net';
-import { fetchPop3Messages } from '../src/fetchers/pop3.js';
-import { JobState } from '../src/store/state.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fetchPop3Messages, Pop3Client } from '../src/fetchers/pop3.js';
+import { JobState } from '../src/store/state.js';
 
 /**
  * Tiny fake POP3 server for unit testing the client.
  */
-function startFakePop3({ messages }) {
-  // messages: [{ uid, raw }]
+function startFakePop3({ messages, onCommand }) {
+  // messages: [{ uid, raw: Buffer|string }]
   return new Promise((resolve) => {
     const server = net.createServer((socket) => {
-      let buf = '';
+      let buf = Buffer.alloc(0);
       let authed = false;
       socket.write('+OK fake pop3 ready\r\n');
       socket.on('data', (chunk) => {
-        buf += chunk.toString('utf8');
+        buf = Buffer.concat([buf, chunk]);
         let idx;
-        while ((idx = buf.indexOf('\r\n')) !== -1) {
-          const line = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
+        while ((idx = buf.indexOf(0x0a)) !== -1) {
+          const end = idx > 0 && buf[idx - 1] === 0x0d ? idx - 1 : idx;
+          const line = buf.subarray(0, end).toString('latin1');
+          buf = buf.subarray(idx + 1);
           const [cmd, ...rest] = line.split(' ');
           const upper = cmd.toUpperCase();
+          onCommand?.(upper, line);
           if (upper === 'USER') {
             socket.write('+OK user\r\n');
           } else if (upper === 'PASS') {
@@ -41,13 +43,21 @@ function startFakePop3({ messages }) {
               socket.write('-ERR no such message\r\n');
             } else {
               socket.write('+OK message follows\r\n');
-              for (const l of m.raw.replace(/\r\n/g, '\n').split('\n')) {
-                socket.write((l.startsWith('.') ? `.${l}` : l) + '\r\n');
+              const rawBuf = Buffer.isBuffer(m.raw) ? m.raw : Buffer.from(m.raw, 'utf8');
+              const lines = splitCrlf(rawBuf);
+              for (const l of lines) {
+                if (l.length > 0 && l[0] === 0x2e) {
+                  socket.write(Buffer.concat([Buffer.from('.'), l, Buffer.from('\r\n')]));
+                } else {
+                  socket.write(Buffer.concat([l, Buffer.from('\r\n')]));
+                }
               }
               socket.write('.\r\n');
             }
           } else if (upper === 'DELE' && authed) {
             socket.write('+OK deleted\r\n');
+          } else if (upper === 'RSET' && authed) {
+            socket.write('+OK reset\r\n');
           } else if (upper === 'QUIT') {
             socket.write('+OK bye\r\n');
             socket.end();
@@ -64,12 +74,40 @@ function startFakePop3({ messages }) {
   });
 }
 
-describe('fetchPop3Messages', () => {
-  let server;
-  let port;
-  let stateDir;
+function splitCrlf(buf) {
+  const out = [];
+  let start = 0;
+  for (let i = 0; i < buf.length; i++) {
+    if (buf[i] === 0x0a) {
+      const end = i > start && buf[i - 1] === 0x0d ? i - 1 : i;
+      out.push(buf.subarray(start, end));
+      start = i + 1;
+    }
+  }
+  if (start < buf.length) out.push(buf.subarray(start));
+  return out;
+}
 
-  before(async () => {
+describe('fetchPop3Messages', () => {
+  const servers = [];
+  const dirs = [];
+
+  function makeTmpDir() {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-pop3-'));
+    dirs.push(d);
+    return d;
+  }
+
+  after(async () => {
+    for (const s of servers) {
+      await new Promise((r) => s.close(() => r()));
+    }
+    for (const d of dirs) {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('logs in, lists UIDL, retrieves new mail, and respects seen UID state', async () => {
     const raw = [
       'From: a@example.com',
       'To: b@example.com',
@@ -82,26 +120,15 @@ describe('fetchPop3Messages', () => {
       'Hi there',
     ].join('\r\n');
 
-    ({ server, port } = await startFakePop3({
+    const { server, port } = await startFakePop3({
       messages: [{ uid: 'uid-abc', raw }],
-    }));
-    stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'mg-pop3-'));
-  });
+    });
+    servers.push(server);
+    const stateDir = makeTmpDir();
 
-  after(() => {
-    server.close();
-  });
-
-  it('logs in, lists UIDL, retrieves new mail', async () => {
     const state = new JobState(stateDir, 'pop3-test').load();
     const session = await fetchPop3Messages(
-      {
-        host: '127.0.0.1',
-        port,
-        secure: false,
-        user: 'u',
-        password: 'p',
-      },
+      { host: '127.0.0.1', port, secure: false, user: 'u', password: 'p' },
       state,
       { maxMessagesPerRun: 10 },
     );
@@ -113,27 +140,96 @@ describe('fetchPop3Messages', () => {
     await session.afterImport(session.messages[0], { deleteAfterImport: false });
     await session.close();
 
-    assert.equal(state.hasPop3Uid('uid-abc'), true);
-
-    // Second run should see nothing new
-    const state2 = new JobState(stateDir, 'pop3-test').load();
-    // mark was only in memory of first state — persist
+    // Job layer owns state.markPop3Uid
+    state.markPop3Uid(session.messages[0].uid);
     state.save();
-    const state3 = new JobState(stateDir, 'pop3-test').load();
-    // pop3 uids need to be saved — JobState.save saves whole data including pop3SeenUids
+
+    const state2 = new JobState(stateDir, 'pop3-test').load();
     const session2 = await fetchPop3Messages(
-      {
-        host: '127.0.0.1',
-        port,
-        secure: false,
-        user: 'u',
-        password: 'p',
-      },
-      state3,
+      { host: '127.0.0.1', port, secure: false, user: 'u', password: 'p' },
+      state2,
       { maxMessagesPerRun: 10 },
     );
-    // Without save after mark, state3 may not have it — we saved state after mark
     assert.equal(session2.messages.length, 0);
     await session2.close();
+  });
+
+  it('preserves 8-bit non-UTF-8 bytes and unstuffs leading dots losslessly', async () => {
+    const header = Buffer.from(
+      'From: a@example.com\r\nMessage-ID: <bin@example.com>\r\nSubject: Binary\r\n\r\n',
+      'ascii',
+    );
+    const binaryLine = Buffer.from([0xb1, 0xe6, 0xea, 0x80, 0xff]);
+    const dotLine = Buffer.from('.hello');
+    const raw = Buffer.concat([header, binaryLine, Buffer.from('\r\n'), dotLine]);
+
+    const { server, port } = await startFakePop3({
+      messages: [{ uid: 'uid-bin', raw }],
+    });
+    servers.push(server);
+    const state = new JobState(makeTmpDir(), 'pop3-bin').load();
+
+    const session = await fetchPop3Messages(
+      { host: '127.0.0.1', port, secure: false, user: 'u', password: 'p' },
+      state,
+    );
+    assert.equal(session.messages.length, 1);
+    assert.equal(Buffer.compare(session.messages[0].raw, raw), 0);
+    await session.close();
+  });
+
+  it('rejects CRLF injection in login credentials before sending commands', async () => {
+    const commands = [];
+    const { server, port } = await startFakePop3({
+      messages: [],
+      onCommand: (cmd) => commands.push(cmd),
+    });
+    servers.push(server);
+
+    const client = new Pop3Client();
+    await client.connect({ host: '127.0.0.1', port, secure: false });
+    await assert.rejects(() => client.login('user\r\nDELE 1', 'pass'), /Invalid characters/);
+    await assert.rejects(() => client.login('user', 'pass\nQUIT'), /Invalid characters/);
+    assert.deepEqual(commands, []);
+    await client.quit();
+  });
+
+  it('rejects messages exceeding maxMessageBytes', async () => {
+    const bigBody = 'x'.repeat(2048);
+    const raw = `Message-ID: <big@example.com>\r\n\r\n${bigBody}`;
+    const { server, port } = await startFakePop3({
+      messages: [{ uid: 'uid-big', raw }],
+    });
+    servers.push(server);
+
+    const client = new Pop3Client({ maxMessageBytes: 256 });
+    await client.connect({ host: '127.0.0.1', port, secure: false });
+    await client.login('u', 'p');
+    await assert.rejects(() => client.retr(1), /maxMessageBytes/);
+    await client.quit();
+  });
+
+  it('sends RSET on rollback before QUIT on close', async () => {
+    const commands = [];
+    const raw = 'Message-ID: <del@example.com>\r\n\r\nBody';
+    const { server, port } = await startFakePop3({
+      messages: [{ uid: 'uid-del', raw }],
+      onCommand: (cmd) => commands.push(cmd),
+    });
+    servers.push(server);
+    const state = new JobState(makeTmpDir(), 'pop3-rset').load();
+
+    const session = await fetchPop3Messages(
+      { host: '127.0.0.1', port, secure: false, user: 'u', password: 'p' },
+      state,
+    );
+    await session.afterImport(session.messages[0], { deleteAfterImport: true });
+    await session.rollback();
+    await session.close();
+
+    const deleIdx = commands.indexOf('DELE');
+    const rsetIdx = commands.indexOf('RSET');
+    const quitIdx = commands.indexOf('QUIT');
+    assert.ok(deleIdx !== -1 && rsetIdx > deleIdx && quitIdx > rsetIdx);
   });
 });
