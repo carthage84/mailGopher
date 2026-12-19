@@ -6,7 +6,11 @@ import { log } from '../logger.js';
 /**
  * Run a single sync job once: fetch from source → insert into Gmail.
  */
-export async function runJobOnce(job, gmailClients, stateDir) {
+export async function runJobOnce(job, gmailClients, stateDir, deps = {}) {
+  const fetchImap = deps.fetchImapMessages || fetchImapMessages;
+  const closeImap = deps.closeImapSession || closeImapSession;
+  const fetchPop3 = deps.fetchPop3Messages || fetchPop3Messages;
+
   const opts = {
     intervalMinutes: 30,
     leaveOnServer: true,
@@ -44,9 +48,9 @@ export async function runJobOnce(job, gmailClients, stateDir) {
 
   try {
     if (protocol === 'imap') {
-      session = await fetchImapMessages(job.source, state, opts);
+      session = await fetchImap(job.source, state, opts);
     } else if (protocol === 'pop3') {
-      session = await fetchPop3Messages(job.source, state, opts);
+      session = await fetchPop3(job.source, state, opts);
     } else {
       throw new Error(`Unsupported protocol: ${protocol}`);
     }
@@ -54,17 +58,25 @@ export async function runJobOnce(job, gmailClients, stateDir) {
     const { messages, afterImport, updateState } = session;
     log.info(`[job:${job.id}] Fetched ${messages.length} candidate message(s)`);
 
+    let contiguousUid = null;
+    let hitError = false;
+
     for (const msg of messages) {
       const mid = msg.messageId ? normalizeMessageId(msg.messageId) : null;
       if (mid && state.hasSeenMessageId(mid)) {
         skipped++;
         // Still advance POP3 UIDL so we don't re-download
         if (protocol === 'pop3') state.markPop3Uid(msg.uid);
+        if (!hitError && typeof msg.uid === 'number') contiguousUid = msg.uid;
         continue;
       }
 
       try {
-        await gmail.insertRaw(msg.raw, labels);
+        await gmail.insertRaw(msg.raw, labels, {
+          mode: job.destination.mode || 'insert',
+          neverMarkSpam: job.destination.neverMarkSpam,
+          processForCalendar: job.destination.processForCalendar,
+        });
         if (mid) state.markSeenMessageId(mid);
         if (protocol === 'pop3') state.markPop3Uid(msg.uid);
 
@@ -75,17 +87,20 @@ export async function runJobOnce(job, gmailClients, stateDir) {
           });
         }
 
+        if (!hitError && typeof msg.uid === 'number') contiguousUid = msg.uid;
         imported++;
-        log.info(
-          `[job:${job.id}] Imported${msg.subject ? `: ${truncate(msg.subject, 80)}` : ''} (${mid || 'no-message-id'})`,
-        );
+        log.info(`[job:${job.id}] Imported (${mid || 'no-message-id'})`);
+        if (msg.subject) {
+          log.debug(`[job:${job.id}] Subject: ${truncate(msg.subject, 80)}`);
+        }
       } catch (err) {
         errors++;
+        hitError = true;
         log.error(`[job:${job.id}] Failed to import message: ${err.message}`);
       }
     }
 
-    if (updateState) updateState();
+    if (updateState) updateState(contiguousUid);
 
     state.data.lastSuccessAt = new Date().toISOString();
     state.data.stats.imported += imported;
@@ -99,12 +114,15 @@ export async function runJobOnce(job, gmailClients, stateDir) {
 
     return { imported, skipped, errors };
   } catch (err) {
+    if (protocol === 'pop3' && session?.rollback) {
+      await session.rollback();
+    }
     state.data.lastError = err.message;
     state.save();
     throw err;
   } finally {
     if (protocol === 'imap') {
-      await closeImapSession(session);
+      await closeImap(session);
     } else if (session?.close) {
       await session.close();
     }

@@ -1,18 +1,23 @@
 import net from 'node:net';
 import tls from 'node:tls';
-import { simpleParser } from 'mailparser';
+import { parseBasicHeaders } from '../utils/headers.js';
 import { log } from '../logger.js';
 
+const DEFAULT_MAX_MESSAGE_BYTES = 35 * 1024 * 1024;
+const CRLF = Buffer.from('\r\n');
+const CONTROL_CHARS_RE = /[\r\n\0]/;
+
 /**
- * Minimal promise-based POP3 client (TLS or plain).
+ * Minimal promise-based POP3 client (TLS or plain) with lossless binary buffering.
  * Avoids third-party POP3 deps with outdated transitive packages.
  */
-class Pop3Client {
-  constructor() {
+export class Pop3Client {
+  constructor({ maxMessageBytes = DEFAULT_MAX_MESSAGE_BYTES } = {}) {
     this.socket = null;
-    this.buffer = '';
+    this.buffer = Buffer.alloc(0);
     this.pending = null;
     this.closed = false;
+    this.maxMessageBytes = maxMessageBytes;
   }
 
   connect({ host, port, secure = true, rejectUnauthorized = true, timeoutMs = 60_000 }) {
@@ -26,7 +31,7 @@ class Pop3Client {
         : net.connect({ host, port }, onConnect);
 
       this.socket = sock;
-      sock.setEncoding('utf8');
+      // Keep raw binary chunks so 8-bit bodies/headers are never corrupted by UTF-8 decoding.
       sock.setTimeout(timeoutMs);
 
       sock.on('data', (chunk) => this.#onData(chunk));
@@ -61,8 +66,13 @@ class Pop3Client {
   }
 
   async login(user, pass) {
-    await this.command(`USER ${user}`);
-    await this.command(`PASS ${pass}`);
+    const u = String(user ?? '');
+    const p = String(pass ?? '');
+    if (CONTROL_CHARS_RE.test(u) || CONTROL_CHARS_RE.test(p)) {
+      throw new Error('Invalid characters in POP3 credentials');
+    }
+    await this.command(`USER ${u}`);
+    await this.command(`PASS ${p}`);
   }
 
   /**
@@ -71,8 +81,9 @@ class Pop3Client {
   async uidl() {
     const res = await this.command('UIDL', { multiline: true });
     const items = [];
-    for (const line of res.lines) {
-      const m = /^(\d+)\s+(\S+)/.exec(line.trim());
+    for (const lineBuf of res.lines) {
+      const line = lineBuf.toString('latin1').trim();
+      const m = /^(\d+)\s+(\S+)/.exec(line);
       if (m) items.push({ num: Number(m[1]), uid: m[2] });
     }
     return items;
@@ -82,14 +93,30 @@ class Pop3Client {
    * @returns {Promise<Buffer>}
    */
   async retr(num) {
-    const res = await this.command(`RETR ${num}`, { multiline: true });
+    const res = await this.command(`RETR ${num}`, {
+      multiline: true,
+      maxBytes: this.maxMessageBytes,
+    });
     // POP3 dot-stuffing: lines starting with ".." become "."
-    const unstuffed = res.lines.map((l) => (l.startsWith('..') ? l.slice(1) : l));
-    return Buffer.from(unstuffed.join('\r\n'), 'utf8');
+    const parts = [];
+    for (let i = 0; i < res.lines.length; i++) {
+      if (i > 0) parts.push(CRLF);
+      const lineBuf = res.lines[i];
+      if (lineBuf.length >= 2 && lineBuf[0] === 0x2e && lineBuf[1] === 0x2e) {
+        parts.push(lineBuf.subarray(1));
+      } else {
+        parts.push(lineBuf);
+      }
+    }
+    return Buffer.concat(parts);
   }
 
   async dele(num) {
     await this.command(`DELE ${num}`);
+  }
+
+  async rset() {
+    await this.command('RSET');
   }
 
   async quit() {
@@ -105,7 +132,7 @@ class Pop3Client {
 
   /**
    * @param {string} cmd
-   * @param {{multiline?: boolean}} opts
+   * @param {{multiline?: boolean, maxBytes?: number}} opts
    */
   command(cmd, opts = {}) {
     if (!this.socket || this.closed) {
@@ -114,10 +141,15 @@ class Pop3Client {
     if (this.pending) {
       return Promise.reject(new Error('POP3 command already in flight'));
     }
+    if (CONTROL_CHARS_RE.test(cmd)) {
+      return Promise.reject(new Error('Invalid control characters in POP3 command'));
+    }
 
     return new Promise((resolve, reject) => {
       this.pending = {
         multiline: Boolean(opts.multiline),
+        maxBytes: opts.maxBytes ?? this.maxMessageBytes,
+        totalBytes: 0,
         lines: [],
         resolve,
         reject,
@@ -128,24 +160,37 @@ class Pop3Client {
   }
 
   #onData(chunk) {
-    this.buffer += chunk;
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'latin1');
+    this.buffer = this.buffer.length === 0 ? buf : Buffer.concat([this.buffer, buf]);
     this.#pump();
+  }
+
+  #readNextLine() {
+    const idx = this.buffer.indexOf(0x0a);
+    if (idx === -1) return null;
+    const end = idx > 0 && this.buffer[idx - 1] === 0x0d ? idx - 1 : idx;
+    const line = this.buffer.subarray(0, end);
+    this.buffer = this.buffer.subarray(idx + 1);
+    return line;
+  }
+
+  #failPending(err) {
+    const p = this.pending;
+    this.pending = null;
+    if (p) p.reject(err);
   }
 
   #pump() {
     if (!this.pending) return;
 
     if (this.pending.mode === 'status') {
-      const idx = this.buffer.indexOf('\n');
-      if (idx === -1) return;
-      const line = this.buffer.slice(0, idx).replace(/\r$/, '');
-      this.buffer = this.buffer.slice(idx + 1);
+      const lineBuf = this.#readNextLine();
+      if (lineBuf === null) return;
+      const line = lineBuf.toString('latin1');
       const ok = line.startsWith('+OK');
       const text = line.replace(/^\+OK\s?/, '').replace(/^-ERR\s?/, '');
       if (!ok) {
-        const p = this.pending;
-        this.pending = null;
-        p.reject(new Error(text || line));
+        this.#failPending(new Error(text || line));
         return;
       }
       if (!this.pending.multiline) {
@@ -161,17 +206,34 @@ class Pop3Client {
 
     // multiline body until lone "."
     while (this.pending) {
-      const idx = this.buffer.indexOf('\n');
-      if (idx === -1) return;
-      const line = this.buffer.slice(0, idx).replace(/\r$/, '');
-      this.buffer = this.buffer.slice(idx + 1);
-      if (line === '.') {
+      const lineBuf = this.#readNextLine();
+      if (lineBuf === null) {
+        if (this.pending.totalBytes + this.buffer.length > this.pending.maxBytes) {
+          const err = new Error(
+            `POP3 message exceeds maxMessageBytes (${this.pending.maxBytes})`,
+          );
+          this.#failPending(err);
+          this.#destroy();
+        }
+        return;
+      }
+      if (lineBuf.length === 1 && lineBuf[0] === 0x2e) {
         const p = this.pending;
         this.pending = null;
         p.resolve({ ok: true, text: '', lines: p.lines });
         return;
       }
-      this.pending.lines.push(line);
+      this.pending.totalBytes += lineBuf.length + 2;
+      if (this.pending.totalBytes > this.pending.maxBytes) {
+        const err = new Error(
+          `POP3 message exceeds maxMessageBytes (${this.pending.maxBytes})`,
+        );
+        this.#failPending(err);
+        this.#destroy();
+        return;
+      }
+      // Copy slice so subsequent buffer compaction cannot retain giant slabs
+      this.pending.lines.push(Buffer.from(lineBuf));
     }
   }
 
@@ -179,6 +241,8 @@ class Pop3Client {
     return new Promise((resolve, reject) => {
       this.pending = {
         multiline: false,
+        maxBytes: this.maxMessageBytes,
+        totalBytes: 0,
         lines: [],
         mode: 'status',
         resolve,
@@ -204,10 +268,17 @@ class Pop3Client {
  */
 export async function fetchPop3Messages(source, state, options = {}) {
   const max = options.maxMessagesPerRun ?? 100;
+  const maxMessageBytes = options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES;
   const port = source.port || (source.secure === false ? 110 : 995);
   const secure = source.secure !== false;
 
-  const client = new Pop3Client();
+  if (!secure) {
+    log.warn(
+      `[pop3] Connecting to ${source.host}:${port} without TLS (credentials will be sent in cleartext)`,
+    );
+  }
+
+  const client = new Pop3Client({ maxMessageBytes });
   await client.connect({
     host: source.host,
     port,
@@ -228,6 +299,7 @@ export async function fetchPop3Messages(source, state, options = {}) {
         messages: [],
         updateState: () => {},
         async afterImport() {},
+        async rollback() {},
         async close() {
           await client.quit();
         },
@@ -247,15 +319,7 @@ export async function fetchPop3Messages(source, state, options = {}) {
     for (const item of toFetch) {
       try {
         const raw = await client.retr(item.num);
-        let messageId = null;
-        let subject = null;
-        try {
-          const parsed = await simpleParser(raw);
-          messageId = parsed.messageId || null;
-          subject = parsed.subject || null;
-        } catch {
-          /* ignore parse errors */
-        }
+        const { messageId, subject } = parseBasicHeaders(raw);
         messages.push({
           uid: item.uid,
           msgNumber: item.num,
@@ -272,9 +336,17 @@ export async function fetchPop3Messages(source, state, options = {}) {
       messages,
       updateState: () => {},
       async afterImport(msg, opts) {
-        state.markPop3Uid(msg.uid);
         if (opts.deleteAfterImport) {
           await client.dele(msg.msgNumber);
+        }
+      },
+      async rollback() {
+        try {
+          if (!client.closed && client.socket) {
+            await client.rset();
+          }
+        } catch {
+          /* ignore */
         }
       },
       async close() {

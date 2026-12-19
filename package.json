@@ -1,6 +1,6 @@
 {
   "name": "mailgopher",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Personal multi-mailbox email importer. Fetch from POP3/IMAP and insert into Gmail via the Gmail API.",
   "type": "module",
   "main": "src/index.js",
@@ -11,6 +11,7 @@
     "start": "node src/index.js",
     "auth": "node src/cli/auth.js",
     "sync-once": "node src/index.js --once",
+    "test": "node --test test/*.test.js",
     "test:parse": "node --test test/*.test.js"
   },
   "engines": {
@@ -24,11 +25,10 @@
     "import",
     "mailporter"
   ],
-  "license": "MIT",
+  "license": "PolyForm-Noncommercial-1.0.0",
   "dependencies": {
     "googleapis": "^174.0.1",
     "imapflow": "^1.7.0",
-    "mailparser": "^3.9.15",
     "open": "^11.0.0",
     "yaml": "^2.9.0"
   }
