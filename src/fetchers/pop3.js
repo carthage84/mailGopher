@@ -1,6 +1,6 @@
 import net from 'node:net';
 import tls from 'node:tls';
-import { simpleParser } from 'mailparser';
+import { parseBasicHeaders } from '../utils/headers.js';
 import { log } from '../logger.js';
 
 /**
@@ -247,15 +247,7 @@ export async function fetchPop3Messages(source, state, options = {}) {
     for (const item of toFetch) {
       try {
         const raw = await client.retr(item.num);
-        let messageId = null;
-        let subject = null;
-        try {
-          const parsed = await simpleParser(raw);
-          messageId = parsed.messageId || null;
-          subject = parsed.subject || null;
-        } catch {
-          /* ignore parse errors */
-        }
+        const { messageId, subject } = parseBasicHeaders(raw);
         messages.push({
           uid: item.uid,
           msgNumber: item.num,

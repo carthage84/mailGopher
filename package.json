@@ -29,7 +29,6 @@
   "dependencies": {
     "googleapis": "^174.0.1",
     "imapflow": "^1.7.0",
-    "mailparser": "^3.9.15",
     "open": "^11.0.0",
     "yaml": "^2.9.0"
   }
