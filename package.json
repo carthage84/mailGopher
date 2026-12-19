@@ -1,6 +1,6 @@
 {
   "name": "mailgopher",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Personal multi-mailbox email importer. Fetch from POP3/IMAP and insert into Gmail via the Gmail API.",
   "type": "module",
   "main": "src/index.js",
