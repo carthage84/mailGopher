@@ -8,19 +8,34 @@
  *   node src/index.js --config path   # custom config path
  *   node src/index.js --job <id>      # only run specific job(s), comma-separated
  */
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.js';
 import { createGmailClients } from './gmail/client.js';
 import { runAllOnce, startScheduler } from './sync/scheduler.js';
 import { log, setLogLevel } from './logger.js';
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const out = { once: false, config: null, job: null, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--once') out.once = true;
-    else if (a === '--config' || a === '-c') out.config = argv[++i];
-    else if (a === '--job' || a === '-j') out.job = argv[++i];
-    else if (a === '--help' || a === '-h') out.help = true;
+    if (a === '--once') {
+      out.once = true;
+    } else if (a === '--config' || a === '-c') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Option ${a} requires a file path argument`);
+      }
+      out.config = next;
+    } else if (a === '--job' || a === '-j') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Option ${a} requires a job id argument`);
+      }
+      out.job = next;
+    } else if (a === '--help' || a === '-h') {
+      out.help = true;
+    }
   }
   return out;
 }
@@ -58,26 +73,15 @@ async function main() {
     process.exit(0);
   }
 
-  const config = loadConfig(args.config);
-  setLogLevel(config.settings?.logLevel || 'info');
-
-  if (args.job) {
-    const want = new Set(
-      args.job
+  const onlyJobs = args.job
+    ? args.job
         .split(',')
         .map((s) => s.trim())
-        .filter(Boolean),
-    );
-    config.jobs = config.jobs.map((j) => ({
-      ...j,
-      enabled: want.has(j.id) ? true : false,
-    }));
-    const enabled = config.jobs.filter((j) => j.enabled);
-    if (enabled.length === 0) {
-      log.error(`No jobs matched --job ${args.job}`);
-      process.exit(1);
-    }
-  }
+        .filter(Boolean)
+    : undefined;
+
+  const config = loadConfig(args.config, { onlyJobs });
+  setLogLevel(config.settings?.logLevel || 'info');
 
   const gmailClients = createGmailClients(config.gmailAccounts);
 
@@ -116,7 +120,9 @@ async function main() {
   log.info('MailGopher is running. Press Ctrl+C to stop.');
 }
 
-main().catch((err) => {
-  log.error(err.stack || err.message || err);
-  process.exit(1);
-});
+if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    log.error(err.stack || err.message || err);
+    process.exit(1);
+  });
+}
