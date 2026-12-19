@@ -1,5 +1,5 @@
 import { ImapFlow } from 'imapflow';
-import { simpleParser } from 'mailparser';
+import { parseBasicHeaders } from '../utils/headers.js';
 import { log } from '../logger.js';
 
 /**
@@ -106,20 +106,18 @@ export async function fetchImapMessages(source, state, options = {}) {
       const raw = Buffer.isBuffer(msg.source) ? msg.source : Buffer.from(msg.source);
 
       let messageId = msg.envelope?.messageId || null;
+      let subject = msg.envelope?.subject || null;
       if (!messageId) {
-        try {
-          const parsed = await simpleParser(raw);
-          messageId = parsed.messageId || null;
-        } catch {
-          /* ignore */
-        }
+        const headers = parseBasicHeaders(raw);
+        messageId = headers.messageId || null;
+        if (!subject) subject = headers.subject || null;
       }
 
       messages.push({
         uid,
         raw,
         messageId,
-        subject: msg.envelope?.subject || null,
+        subject,
         date: msg.envelope?.date || null,
         flags: msg.flags || new Set(),
       });
