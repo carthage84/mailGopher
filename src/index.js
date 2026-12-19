@@ -109,10 +109,21 @@ async function main() {
 
   const scheduler = startScheduler(config, gmailClients);
 
+  let shuttingDown = false;
   const shutdown = (sig) => {
-    log.info(`Received ${sig}, shutting down…`);
-    scheduler.stop();
-    process.exit(0);
+    if (shuttingDown) {
+      log.warn(`Received second ${sig}, forcing exit`);
+      process.exit(1);
+    }
+    shuttingDown = true;
+    log.info(`Received ${sig}, shutting down gracefully…`);
+    scheduler
+      .stop()
+      .then(() => process.exit(0))
+      .catch((err) => {
+        log.error(`Shutdown error: ${err.message}`);
+        process.exit(1);
+      });
   };
   process.on('SIGINT', () => shutdown('SIGINT'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));

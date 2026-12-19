@@ -72,7 +72,11 @@ export async function runJobOnce(job, gmailClients, stateDir, deps = {}) {
       }
 
       try {
-        await gmail.insertRaw(msg.raw, labels);
+        await gmail.insertRaw(msg.raw, labels, {
+          mode: job.destination.mode || 'insert',
+          neverMarkSpam: job.destination.neverMarkSpam,
+          processForCalendar: job.destination.processForCalendar,
+        });
         if (mid) state.markSeenMessageId(mid);
         if (protocol === 'pop3') state.markPop3Uid(msg.uid);
 
@@ -85,9 +89,10 @@ export async function runJobOnce(job, gmailClients, stateDir, deps = {}) {
 
         if (!hitError && typeof msg.uid === 'number') contiguousUid = msg.uid;
         imported++;
-        log.info(
-          `[job:${job.id}] Imported${msg.subject ? `: ${truncate(msg.subject, 80)}` : ''} (${mid || 'no-message-id'})`,
-        );
+        log.info(`[job:${job.id}] Imported (${mid || 'no-message-id'})`);
+        if (msg.subject) {
+          log.debug(`[job:${job.id}] Subject: ${truncate(msg.subject, 80)}`);
+        }
       } catch (err) {
         errors++;
         hitError = true;
@@ -109,6 +114,9 @@ export async function runJobOnce(job, gmailClients, stateDir, deps = {}) {
 
     return { imported, skipped, errors };
   } catch (err) {
+    if (protocol === 'pop3' && session?.rollback) {
+      await session.rollback();
+    }
     state.data.lastError = err.message;
     state.save();
     throw err;
