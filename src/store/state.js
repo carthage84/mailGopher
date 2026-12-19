@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { log } from '../logger.js';
@@ -15,6 +16,7 @@ export class JobState {
       jobId,
       seenMessageIds: {},
       // IMAP: last processed UID (per folder)
+      imapLastUid: null,
       imapUidNext: null,
       imapUidValidity: null,
       // POP3: last known UIDL set / watermark
@@ -27,7 +29,7 @@ export class JobState {
   }
 
   load() {
-    fs.mkdirSync(this.dir, { recursive: true });
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
     if (fs.existsSync(this.file)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(this.file, 'utf8'));
@@ -40,10 +42,15 @@ export class JobState {
   }
 
   save() {
-    fs.mkdirSync(this.dir, { recursive: true });
-    const tmp = `${this.file}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2));
+    fs.mkdirSync(this.dir, { recursive: true, mode: 0o700 });
+    const tmp = `${this.file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(this.data, null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, this.file);
+    try {
+      fs.chmodSync(this.file, 0o600);
+    } catch {
+      /* windows */
+    }
   }
 
   hasSeenMessageId(messageId) {

@@ -9,6 +9,12 @@ const SENSITIVE_KEYS = new Set([
   'refresh_token',
 ]);
 
+const RESOLVABLE_SECRET_KEYS = new Set([
+  ...SENSITIVE_KEYS,
+  'clientid',
+  'client_id',
+]);
+
 /**
  * Secret references — no crypto in-app. Use Linux tools for storage:
  *
@@ -68,23 +74,27 @@ export function resolveSecretValue(value, opts = {}) {
 }
 
 /**
- * Deep-walk config; resolve file:/env: strings. Mutates nothing; returns new tree.
+ * Deep-walk config; resolve file:/env: strings ONLY on known secret/credential keys.
+ * Non-secret fields (e.g. labels, job ids, hosts, folders) are left untouched.
+ * Mutates nothing; returns new tree.
  */
 export function resolveSecretRefs(config, opts = {}) {
-  function walk(node) {
+  function walk(node, key) {
     if (typeof node === 'string') {
-      if (isSecretRef(node)) return resolveSecretValue(node, opts);
+      if (key && RESOLVABLE_SECRET_KEYS.has(key.toLowerCase()) && isSecretRef(node)) {
+        return resolveSecretValue(node, opts);
+      }
       return node;
     }
-    if (Array.isArray(node)) return node.map(walk);
+    if (Array.isArray(node)) return node.map((item) => walk(item, null));
     if (node && typeof node === 'object') {
       const out = {};
-      for (const [k, v] of Object.entries(node)) out[k] = walk(v);
+      for (const [k, v] of Object.entries(node)) out[k] = walk(v, k);
       return out;
     }
     return node;
   }
-  return walk(config);
+  return walk(config, null);
 }
 
 /**

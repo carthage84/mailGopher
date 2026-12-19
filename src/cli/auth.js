@@ -6,8 +6,9 @@
  *   node src/cli/auth.js --account personal
  *   node src/cli/auth.js --account personal --out /etc/mailgopher/personal.refresh
  */
+import crypto from 'node:crypto';
 import http from 'node:http';
-import { URL } from 'node:url';
+import { URL, fileURLToPath } from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 import open from 'open';
@@ -19,16 +20,62 @@ import { isSecretRef, resolveSecretValue } from '../credentials/resolve.js';
 
 const REDIRECT_PORT = 53682;
 const REDIRECT_URI = `http://127.0.0.1:${REDIRECT_PORT}/oauth2callback`;
+const DEFAULT_CALLBACK_TIMEOUT_MS = 5 * 60 * 1000;
 
-function parseArgs(argv) {
+export function escapeHtml(value) {
+  return String(value ?? '').replace(/[&<>"']/g, (ch) => {
+    switch (ch) {
+      case '&':
+        return '&amp;';
+      case '<':
+        return '&lt;';
+      case '>':
+        return '&gt;';
+      case '"':
+        return '&quot;';
+      case "'":
+        return '&#39;';
+      default:
+        return ch;
+    }
+  });
+}
+
+function constantTimeEquals(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function parseArgs(argv) {
   const out = { account: null, config: null, out: null, write: true, help: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a === '--account' || a === '-a') out.account = argv[++i];
-    else if (a === '--config' || a === '-c') out.config = argv[++i];
-    else if (a === '--out' || a === '-o') out.out = argv[++i];
-    else if (a === '--no-write') out.write = false;
-    else if (a === '--help' || a === '-h') out.help = true;
+    if (a === '--account' || a === '-a') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Option ${a} requires an account name argument`);
+      }
+      out.account = next;
+    } else if (a === '--config' || a === '-c') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Option ${a} requires a file path argument`);
+      }
+      out.config = next;
+    } else if (a === '--out' || a === '-o') {
+      const next = argv[++i];
+      if (!next || next.startsWith('-')) {
+        throw new Error(`Option ${a} requires an output path argument`);
+      }
+      out.out = next;
+    } else if (a === '--no-write') {
+      out.write = false;
+    } else if (a === '--help' || a === '-h') {
+      out.help = true;
+    }
   }
   return out;
 }
@@ -52,11 +99,25 @@ The token is written to a mode-0600 file (not into config.yaml).
 `);
 }
 
-async function waitForCode() {
+export async function waitForCode({
+  expectedState,
+  port = REDIRECT_PORT,
+  timeoutMs = DEFAULT_CALLBACK_TIMEOUT_MS,
+} = {}) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
+    const finish = (fn, value) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      server.close();
+      fn(value);
+    };
+
     const server = http.createServer((req, res) => {
       try {
-        const u = new URL(req.url, `http://127.0.0.1:${REDIRECT_PORT}`);
+        const u = new URL(req.url, `http://127.0.0.1:${port}`);
         if (u.pathname !== '/oauth2callback') {
           res.writeHead(404);
           res.end('Not found');
@@ -64,27 +125,45 @@ async function waitForCode() {
         }
         const err = u.searchParams.get('error');
         if (err) {
-          res.writeHead(400, { 'Content-Type': 'text/html' });
-          res.end(`<h1>Auth failed</h1><p>${err}</p>`);
-          server.close();
-          reject(new Error(err));
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<h1>Auth failed</h1><p>${escapeHtml(err)}</p>`);
+          finish(reject, new Error(err));
+          return;
+        }
+        const returnedState = u.searchParams.get('state');
+        if (!expectedState || !constantTimeEquals(returnedState, expectedState)) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h1>Auth failed</h1><p>Invalid or missing state parameter.</p>');
+          finish(reject, new Error('OAuth state mismatch (possible CSRF)'));
           return;
         }
         const code = u.searchParams.get('code');
-        res.writeHead(200, { 'Content-Type': 'text/html' });
+        if (!code) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<h1>Auth failed</h1><p>Missing authorization code.</p>');
+          finish(reject, new Error('Missing OAuth authorization code'));
+          return;
+        }
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         res.end(
           '<h1>MailGopher authorized</h1><p>You can close this tab and return to the terminal.</p>',
         );
-        server.close();
-        resolve(code);
+        finish(resolve, code);
       } catch (e) {
-        reject(e);
+        finish(reject, e);
       }
     });
-    server.listen(REDIRECT_PORT, '127.0.0.1', () => {
-      log.info(`Listening for OAuth callback on ${REDIRECT_URI}`);
+
+    timer = setTimeout(() => {
+      finish(reject, new Error('OAuth callback timed out'));
+    }, timeoutMs);
+
+    server.listen(port, '127.0.0.1', () => {
+      const addr = server.address();
+      const actualPort = typeof addr === 'object' && addr ? addr.port : port;
+      log.info(`Listening for OAuth callback on http://127.0.0.1:${actualPort}/oauth2callback`);
     });
-    server.on('error', reject);
+    server.on('error', (err) => finish(reject, err));
   });
 }
 
@@ -93,22 +172,27 @@ function loadRawConfig(configPath) {
   return configPath.endsWith('.json') ? JSON.parse(raw) : YAML.parse(raw);
 }
 
-function writeSecretFile(filePath, value) {
-  const dir = path.dirname(filePath);
-  fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.tmp`;
-  fs.writeFileSync(tmp, value, { encoding: 'utf8', mode: 0o600 });
+function writeAtomic(filePath, content, mode) {
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  fs.writeFileSync(tmp, content, mode !== undefined ? { encoding: 'utf8', mode } : 'utf8');
   fs.renameSync(tmp, filePath);
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    /* windows */
+  if (mode !== undefined) {
+    try {
+      fs.chmodSync(filePath, mode);
+    } catch {
+      /* windows */
+    }
   }
 }
 
-function writeConfigRefreshTokenRef(configPath, accountKey, fileRef) {
+function writeSecretFile(filePath, value) {
+  const dir = path.dirname(filePath);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  writeAtomic(filePath, value, 0o600);
+}
+
+export function writeConfigRefreshTokenRef(configPath, accountKey, fileRef) {
   const raw = fs.readFileSync(configPath, 'utf8');
-  const ref = JSON.stringify(fileRef); // quoted
 
   if (configPath.endsWith('.json')) {
     const data = JSON.parse(raw);
@@ -116,25 +200,19 @@ function writeConfigRefreshTokenRef(configPath, accountKey, fileRef) {
       throw new Error(`Account ${accountKey} not found in config`);
     }
     data.gmailAccounts[accountKey].refreshToken = fileRef;
-    fs.writeFileSync(configPath, JSON.stringify(data, null, 2));
+    writeAtomic(configPath, JSON.stringify(data, null, 2));
     return;
   }
 
-  const keyRe = new RegExp(
-    `(gmailAccounts:[\\s\\S]*?\\b${accountKey}:[\\s\\S]*?refreshToken:\\s*)(["'][^"']*["']|\\S*)`,
-    'm',
-  );
-  if (keyRe.test(raw)) {
-    fs.writeFileSync(configPath, raw.replace(keyRe, `$1${ref}`));
-    return;
+  const doc = YAML.parseDocument(raw);
+  if (doc.errors.length > 0) {
+    throw doc.errors[0];
   }
-
-  const data = YAML.parse(raw);
-  if (!data.gmailAccounts?.[accountKey]) {
+  if (!doc.hasIn(['gmailAccounts', accountKey])) {
     throw new Error(`Account ${accountKey} not found in config`);
   }
-  data.gmailAccounts[accountKey].refreshToken = fileRef;
-  fs.writeFileSync(configPath, YAML.stringify(data));
+  doc.setIn(['gmailAccounts', accountKey, 'refreshToken'], fileRef);
+  writeAtomic(configPath, doc.toString());
 }
 
 async function main() {
@@ -165,9 +243,19 @@ async function main() {
   }
 
   const baseDir = path.dirname(configPath);
+  const allowPlaintext = config.settings?.allowPlaintextSecrets === true;
+  let clientId = account.clientId;
+  if (isSecretRef(clientId)) {
+    clientId = resolveSecretValue(clientId, { baseDir });
+  }
   let clientSecret = account.clientSecret;
   if (isSecretRef(clientSecret)) {
     clientSecret = resolveSecretValue(clientSecret, { baseDir });
+  } else if (clientSecret && !allowPlaintext) {
+    console.error(
+      `gmailAccounts.${args.account}.clientSecret is plaintext in config. Use "file:..." or "env:..." (or set settings.allowPlaintextSecrets: true).`,
+    );
+    process.exit(1);
   }
   if (!clientSecret) {
     console.error(`gmailAccounts.${args.account}.clientSecret is empty`);
@@ -176,13 +264,19 @@ async function main() {
 
   const oauth2 = createOAuthClient({
     ...account,
+    clientId,
     clientSecret,
     redirectUri: REDIRECT_URI,
   });
+  const state = crypto.randomBytes(24).toString('hex');
+  const { codeVerifier, codeChallenge } = await oauth2.generateCodeVerifierAsync();
   const authUrl = oauth2.generateAuthUrl({
     access_type: 'offline',
     prompt: 'consent',
     scope: SCOPES,
+    state,
+    code_challenge: codeChallenge,
+    code_challenge_method: 'S256',
   });
 
   log.info(`Authorize Gmail access for account "${args.account}" (${account.email || 'unknown'})`);
@@ -190,8 +284,8 @@ async function main() {
   await open(authUrl);
   console.log('\nIf the browser did not open, visit:\n', authUrl, '\n');
 
-  const code = await waitForCode();
-  const { tokens } = await oauth2.getToken(code);
+  const code = await waitForCode({ expectedState: state });
+  const { tokens } = await oauth2.getToken({ code, codeVerifier });
   if (!tokens.refresh_token) {
     console.error(
       'No refresh_token returned. Revoke prior grants at https://myaccount.google.com/permissions and try again.',
@@ -225,7 +319,9 @@ async function main() {
   log.info(`Config refreshToken → ${fileRef}`);
 }
 
-main().catch((err) => {
-  console.error(err.message || err);
-  process.exit(1);
-});
+if (path.resolve(process.argv[1] || '') === fileURLToPath(import.meta.url)) {
+  main().catch((err) => {
+    console.error(err.message || err);
+    process.exit(1);
+  });
+}

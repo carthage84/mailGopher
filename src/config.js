@@ -56,6 +56,35 @@ function isSet(value) {
   return typeof value === 'string' && value.length > 0;
 }
 
+function assertPositiveNumber(value, label) {
+  if (value === undefined || value === null) return;
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) {
+    throw new Error(`${label} must be a positive finite number`);
+  }
+}
+
+function applyOnlyJobsFilter(config, onlyJobs) {
+  if (!onlyJobs) return config;
+  const want =
+    onlyJobs instanceof Set
+      ? onlyJobs
+      : new Set(
+          (Array.isArray(onlyJobs) ? onlyJobs : String(onlyJobs).split(','))
+            .map((s) => String(s).trim())
+            .filter(Boolean),
+        );
+  if (want.size === 0) return config;
+
+  const jobs = (config.jobs || []).map((j) => ({
+    ...j,
+    enabled: want.has(j.id),
+  }));
+  if (!jobs.some((j) => j.enabled)) {
+    throw new Error(`No jobs matched --job ${[...want].join(',')}`);
+  }
+  return { ...config, jobs };
+}
+
 function validate(config) {
   if (!config.gmailAccounts || Object.keys(config.gmailAccounts).length === 0) {
     throw new Error('config.gmailAccounts must define at least one Gmail destination account');
@@ -99,6 +128,7 @@ function validate(config) {
         `job ${job.id}: source.password is required (e.g. "file:…/password" or "env:…")`,
       );
     }
+    assertPositiveNumber(src.port, `job ${job.id}: source.port`);
 
     const dest = job.destination;
     if (!dest?.gmailAccount) {
@@ -109,6 +139,23 @@ function validate(config) {
         `job ${job.id}: destination.gmailAccount "${dest.gmailAccount}" is not defined in gmailAccounts`,
       );
     }
+    if (dest.labels !== undefined) {
+      if (!Array.isArray(dest.labels) || !dest.labels.every((l) => typeof l === 'string')) {
+        throw new Error(`job ${job.id}: destination.labels must be an array of strings`);
+      }
+    }
+    if (dest.mode !== undefined && dest.mode !== 'insert' && dest.mode !== 'import') {
+      throw new Error(`job ${job.id}: destination.mode must be "insert" or "import"`);
+    }
+
+    if (job.options) {
+      assertPositiveNumber(job.options.intervalMinutes, `job ${job.id}: options.intervalMinutes`);
+      assertPositiveNumber(
+        job.options.maxMessagesPerRun,
+        `job ${job.id}: options.maxMessagesPerRun`,
+      );
+      assertPositiveNumber(job.options.maxMessageBytes, `job ${job.id}: options.maxMessageBytes`);
+    }
   }
 
   return config;
@@ -116,6 +163,9 @@ function validate(config) {
 
 function validateResolved(config) {
   for (const [key, acc] of Object.entries(config.gmailAccounts || {})) {
+    if (!acc.clientId || typeof acc.clientId !== 'string') {
+      throw new Error(`gmailAccounts.${key}: clientId unresolved/empty`);
+    }
     if (!acc.clientSecret) {
       throw new Error(`gmailAccounts.${key}: clientSecret unresolved/empty`);
     }
@@ -128,7 +178,7 @@ function validateResolved(config) {
   }
 }
 
-export function loadConfigRaw(cliPath) {
+export function loadConfigRaw(cliPath, opts = {}) {
   const filePath = resolveConfigPath(cliPath);
   let config = loadFile(filePath);
   config = {
@@ -137,6 +187,7 @@ export function loadConfigRaw(cliPath) {
     settings: { ...DEFAULTS.settings, ...(config.settings || {}) },
   };
   config = applyEnvOverrides(config);
+  config = applyOnlyJobsFilter(config, opts.onlyJobs);
   validate(config);
   config._path = filePath;
   return config;
@@ -145,10 +196,10 @@ export function loadConfigRaw(cliPath) {
 /**
  * Load config and resolve file:/env: secret references.
  */
-export function loadConfig(cliPath) {
+export function loadConfig(cliPath, opts = {}) {
   const filePath = resolveConfigPath(cliPath);
   log.info(`Loading config from ${filePath}`);
-  let config = loadConfigRaw(cliPath);
+  let config = loadConfigRaw(cliPath, opts);
   const { config: resolved } = applySecretsToConfig(config, {
     baseDir: path.dirname(filePath),
   });

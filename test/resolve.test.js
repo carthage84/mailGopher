@@ -52,13 +52,16 @@ describe('secret resolve', () => {
     delete process.env.FOO_BAR;
   });
 
-  it('resolveSecretRefs walks config', () => {
+  it('resolveSecretRefs resolves secret keys and ignores non-secret fields', () => {
     process.env.MG_X = '1';
     const out = resolveSecretRefs({
-      source: { password: 'env:MG_X' },
+      source: { password: 'env:MG_X', folder: 'file:/etc/passwd' },
+      destination: { labels: ['file:/etc/passwd', 'env:MG_X'] },
       keep: 'ok',
     });
     assert.equal(out.source.password, '1');
+    assert.equal(out.source.folder, 'file:/etc/passwd');
+    assert.deepEqual(out.destination.labels, ['file:/etc/passwd', 'env:MG_X']);
     assert.equal(out.keep, 'ok');
     delete process.env.MG_X;
   });
