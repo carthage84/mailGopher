@@ -34,6 +34,7 @@ jobs:
       idle: true
     destination:
       gmailAccount: personal
+      # mode: insert  # or import (runs Gmail spam/filter rules)
       labels:
         - Imported/Yahoo
     options:

@@ -68,9 +68,10 @@ Disk encryption (`LUKS`, etc.) is the host’s job. Don’t commit the `secrets/
 
 ```bash
 npm run auth -- --account personal
-# writes data/secrets/gmail.personal.refreshToken (0600)
+# writes data/secrets/gmail.personal.refreshToken (0600) by default
 # and sets refreshToken: "file:./…" in config
 
+# or write directly to a specific path:
 npm run auth -- --account personal --out /etc/mailgopher/secrets/gmail.personal.refreshToken
 ```
 
@@ -323,6 +324,7 @@ jobs:
       idle: true
     destination:
       gmailAccount: personal
+      # mode: insert  # or import (runs Gmail spam/filter rules)
       labels: [Imported/Yahoo]
     options:
       intervalMinutes: 15
@@ -338,6 +340,13 @@ node src/index.js --once --job yahoo-imap-to-personal
 ```
 
 State (dedupe cursors) defaults to `./data/jobs/`.
+
+### Destination options
+
+- `destination.mode`: `insert` (default, behaves like `IMAP APPEND` and bypasses Gmail spam/filter rules) or `import` (runs Gmail spam classification, filters, and supports larger messages). In `import` mode you can also set `neverMarkSpam` and `processForCalendar`.
+- Without an explicit `INBOX` label, `insert` places messages in **All Mail** with the configured label(s).
+- Message subjects are only written to logs when `settings.logLevel: debug` (at `info`, only message IDs are logged to avoid leaking sensitive subjects into `journald`).
+- POP3 uses lossless binary buffering and supports `options.maxMessageBytes` (default 35 MB).
 
 ## Provider endpoints
 
@@ -355,11 +364,12 @@ Gmail as **source** usually needs an [App Password](https://myaccount.google.com
 src/
   index.js
   config.js
-  credentials/resolve.js    # file: / env: refs
+  credentials/resolve.js    # file: / env: refs (secret keys only)
   cli/auth.js
   gmail/client.js
   fetchers/imap.js
   fetchers/pop3.js
+  utils/headers.js          # lightweight RFC 5322 header parser
   sync/
   store/
 deploy/mailgopher.service.example
@@ -367,13 +377,35 @@ deploy/mailgopher-oneshot.service.example
 deploy/mailgopher.timer.example
 deploy/config.systemd.example.yaml
 config.example.yaml
+CONTRIBUTING.md             # Gitflow workflow
 ```
+
+## Development
+
+```bash
+npm test
+```
+
+This repository uses Gitflow (`main`, `develop`, `feature/*`, `fix/*`, `docs/*`, `chore/*`, `release/*`, `hotfix/*`). See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for details.
 
 ## Google OAuth
 
 1. Enable Gmail API; create OAuth client (Desktop, or Web redirect `http://127.0.0.1:53682/oauth2callback`).
 2. Store client secret in a file; reference with `file:`.
-3. `npm run auth -- --account <name>` per destination Gmail account.
+3. `npm run auth -- --account <name>` per destination Gmail account (uses loopback callback with `state` and PKCE).
+
+### OAuth consent screen modes (important)
+
+`gmail.insert` is a Google **Restricted Scope**. Choosing the right publishing mode in Google Cloud avoids unexpected token expiration:
+
+| Mode | Best for | Token expiry | Verification / CASA |
+| --- | --- | --- | --- |
+| **Personal Mode** | Single personal `@gmail.com` account (the account that created the project) | No 7-day expiry | Not required (no unverified-app warning). Permanent one-time choice per project; other accounts cannot sign in. |
+| **Internal** | Google Workspace organization | No 7-day expiry | Not required for accounts in your organization. |
+| **External — Testing** | Short-term testing only | **Expires every 7 days** (`invalid_grant`) | Not required, but unsuitable for unattended `systemd` runs. |
+| **External — In production (unverified)** | Multiple personal `@gmail.com` accounts in one project (up to 100 users) | No 7-day expiry | Not required for personal use; click through the unverified-app warning once per account. Re-authorize after switching from Testing. |
+
+If you distribute a hosted/commercial multi-user service using a shared OAuth client ID with `gmail.insert`, Google requires full Restricted Scope verification and an annual third-party security assessment (CASA).
 
 If no `refresh_token` is returned, revoke the app at [Google Account permissions](https://myaccount.google.com/permissions) and auth again.
 
